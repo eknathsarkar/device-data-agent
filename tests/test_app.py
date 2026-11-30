@@ -20,13 +20,17 @@ def test_demo_flow():
     text = " ".join(s.value for s in at.success)
     assert "devices" in text, text
     # screening flagged the leaky and dead devices
-    keep_tables = [d for d in at.get("arrow_data_frame")]
     assert at.session_state["keep"]["IdVg"]["nFET_D07"] is False
     assert at.session_state["keep"]["IdVg"]["nFET_D09"] is False
     assert at.session_state["keep"]["IdVg"]["nFET_D01"] is True
-    # switch geometry to GAA and re-run
-    at.radio(key="g_structure").set_value("GAA nanosheet").run()
+    # bulk geometry: make the nFET batch FinFETs and set fin height / pitch
+    at.number_input(key="g_Hfin").set_value(40.0).run()
+    at.number_input(key="g_pitch").set_value(200.0).run()
+    at.text_input[0].set_value("nFET_D").run()
+    at.selectbox[0].set_value("FinFET").run()
+    next(b for b in at.button if b.label == "Apply").click().run()
     assert not at.exception, [e.value for e in at.exception]
+    assert at.session_state["dev_geo"]["nFET_D01"]["Structure"] == "FinFET"
     # publish: parameter distribution
     at.radio(key="pub_kind").set_value("Parameter distribution").run()
     assert not at.exception, [e.value for e in at.exception]

@@ -29,9 +29,11 @@ st.set_page_config(page_title="Device Data Agent", page_icon=":material/bolt:", 
 ss = st.session_state
 for k, v in {"files": {}, "cfg": {}, "log": [], "keep": {}, "dev_geo": {}, "upl": 0}.items():
     ss.setdefault(k, v)
-ss.setdefault("geo", {"structure": "Planar", "L": 0.1, "W": 1.0, "Hfin": 50.0, "Wfin": 6.0, "Nfin": 2,
+ss.setdefault("geo", {"structure": "Planar", "L": 0.1, "W": 1.0, "Hfin": 0.0, "pitch": 0.0, "Wfin": 50.0,
                       "Wsh": 30.0, "Tsh": 5.0, "Nsheet": 3, "cap_shape": "Square / rectangle (L × W)",
                       "Lc_um": 100.0, "Wc_um": 100.0, "D_um": 100.0, "semi": "Si", "eps": 11.7, "polarity": "auto"})
+STRUCTURES = ["Planar", "FinFET", "GAA nanosheet"]
+MATERIALS = {"Si": 11.7, "Ge": 16.0, "GaAs": 12.9, "AOS / thin film": None}
 
 
 ss.setdefault("log_keys", set())
@@ -77,7 +79,35 @@ def init_cfg(pf):
     log("Identify", f"{pf.name}: {pf.fmt}. {ss.cfg[pf.signature]['guess']}")
 
 
+def memo(name: str, key, fn):
+    """Session-level memo: Streamlit reruns the whole script on every click, so heavy steps are reused
+    unless their inputs (data, mapping, geometry, settings) changed."""
+    store = ss.setdefault("_memo", {})
+    k = (name, key)
+    if k not in store:
+        if len(store) > 300:
+            store.clear()
+        store[k] = fn()
+    return store[k]
+
+
+def jkey(obj) -> str:
+    return json.dumps(obj, sort_keys=True, default=str)
+
+
+def data_key() -> str:
+    cfg = {s: {k: c.get(k) for k in ("meas_type", "overrides", "units", "wide_mode", "run_bias", "plan")}
+           for s, c in ss.cfg.items()}
+    return jkey([sorted((n, len(b)) for n, b in ss.files.items()), cfg])
+
+
 def build_devices() -> dict:
+    for name, data in ss.files.items():            # identification (cheap, cached) before the key is taken
+        init_cfg(parse_cached(name, data))
+    return memo("devices", data_key(), _build_devices)
+
+
+def _build_devices() -> dict:
     out = {k: [] for k in TYPE_LABELS}
     names = set()
     for name, data in ss.files.items():
@@ -87,7 +117,8 @@ def build_devices() -> dict:
         plan = c.get("plan") or {}
         x = plan.get("x") if c["meas_type"] == "Other" and plan.get("x") else None
         try:
-            devs = dio.devices_from_file(pf, c["meas_type"], c.get("wide_mode"), c.get("overrides"), c.get("units"), x=x)
+            devs = dio.devices_from_file(pf, c["meas_type"], c.get("wide_mode"), c.get("overrides"), c.get("units"), x=x,
+                                         run_bias=c.get("run_bias"))
         except Exception as exc:                      # keep the app alive on odd files
             log("Error", f"{name}: {exc}")
             continue
@@ -112,14 +143,37 @@ def load_demo():
     log("Upload", f"Loaded {len(picks)} demo files (synthetic, physics-based)")
 
 
+def dev_geo_row(d) -> dict:
+    """Geometry of one device: your edits > values parsed from the file name > the defaults in step 2."""
+    g, o, n = ss.geo, ss.dev_geo.get(d.name, {}), getattr(d, "geo", {}) or {}
+    pick = lambda *vals: next((v for v in vals if v not in (None, "", 0) and not (isinstance(v, float) and np.isnan(v))), None)
+    structure = pick(o.get("Structure"), "FinFET" if "fin" in d.name.lower() else None, "Planar")
+    material = pick(o.get("Material"), "Si")
+    W = pick(o.get("W"), n.get("W_um"), g["W"])
+    L = pick(o.get("L"), n.get("L_um"), g["L"])
+    finw = pick(o.get("FinW"), n.get("FinW_nm"), g["Wfin"])
+    area_um2 = pick(o.get("Area_um2"), n.get("Area_um2"), (pipeline.area_cm2(g) or 0) * 1e8)
+    weff, nfin, note = W, None, ""
+    if structure == "FinFET":
+        if g["Hfin"] > 0 and g["pitch"] > 0:
+            nfin = max(1, int(W * 1e3 // g["pitch"]))
+            weff = nfin * (2 * g["Hfin"] + finw) * 1e-3
+        else:
+            note = "fin height/pitch not set: normalized by drawn W"
+    elif structure == "GAA nanosheet":
+        weff = g["Nsheet"] * 2 * (g["Wsh"] + g["Tsh"]) * 1e-3
+    return {"Structure": structure, "Material": material, "W": W, "L": L, "FinW": finw, "Nfin": nfin,
+            "W_eff": weff, "Area_um2": area_um2, "note": note,
+            "from_name": ", ".join(k for k in ("W_um", "L_um", "FinW_nm", "Area_um2") if k in n)}
+
+
 def geo_by_dev(devs) -> dict:
-    g = ss.geo
-    weff, area = pipeline.w_eff_um(g), pipeline.area_cm2(g)
     out = {}
     for d in devs:
-        o = ss.dev_geo.get(d.name, {})
-        out[d.name] = {"W": o.get("W") or weff, "L": o.get("L") or g["L"],
-                       "area": (o["Area_um2"] * 1e-8) if o.get("Area_um2") else area}
+        r = dev_geo_row(d)
+        eps = MATERIALS.get(r["Material"]) or ss.geo["eps"]
+        out[d.name] = {"W": r["W_eff"], "L": r["L"], "area": (r["Area_um2"] or 0) * 1e-8 or None,
+                       "eps": eps, "thin_film": r["Material"].startswith("AOS")}
     return out
 
 
@@ -147,10 +201,17 @@ def pick_cols(df: pd.DataFrame, bases: list[str]) -> list[str]:
 
 
 def run_type(mt, devs):
-    return pipeline.analyze(devs, mt, geo_by_dev(devs), opts())
+    gb = geo_by_dev(devs)
+    key = jkey([data_key(), mt, [d.name for d in devs], gb, opts()])
+    return memo("analyze", key, lambda: pipeline.analyze(devs, mt, gb, opts()))
 
 
-def fmt_cols(df: pd.DataFrame, skip=("device", "substrate", "polarity")) -> dict:
+def run_screen(mt, devs, dev_df, flags, W_ref):
+    key = jkey([data_key(), mt, [d.name for d in devs], geo_by_dev(devs), opts()])
+    return memo("screen", key, lambda: pipeline.screen_devices(devs, mt, dev_df, flags, opts(), W_ref))
+
+
+def fmt_cols(df: pd.DataFrame, skip=("device", "substrate", "accumulation", "polarity")) -> dict:
     """Scientific format for columns whose typical magnitude is very small or very large."""
     cfg = {}
     for c in df.columns:
@@ -215,11 +276,18 @@ with st.sidebar:
         o["lin_window"] = st.number_input("Ron fit window |Vd| ≤ (V)", value=0.1, min_value=0.01)
         ss.opts = o
     with st.expander("AI assistant (optional)"):
-        typed = st.text_input("Anthropic API key", type="password", help="Kept only in this browser session.")
+        typed = st.text_input("Anthropic API key", type="password", help="Your own key; kept only in this browser session.")
+        shared_key = llm.get_key(None)
+        passcode = llm.get_secret("AI_PASSCODE")
+        unlocked = True
+        if shared_key and passcode and not typed:
+            entered = st.text_input("Group passcode", type="password",
+                                    help="The hosted app's shared key is used only after the group passcode.")
+            unlocked = entered == passcode
         ss.model = st.text_input("Model", value=ss.get("model", llm.DEFAULT_MODEL))
-        ss.key = llm.get_key(typed or None)
-        st.caption("Key found: AI mapping and description interpretation are on." if ss.key else
-                   "No key: rule-based format detection and manual planning (everything else works).")
+        ss.key = typed or (shared_key if unlocked else None)
+        st.caption("AI on: column mapping and description interpretation are available." if ss.key else
+                   "AI off: rule-based format detection and manual planning (everything else works).")
     st.caption("Numbers come only from deterministic, logged methods; the AI only proposes mappings and plans.")
 
 # ======================================================================== main
@@ -338,6 +406,32 @@ with tabs[0]:
                     b3.download_button("Template JSON", json.dumps(tpl, indent=2), file_name=f"{sig}.json",
                                        key=f"tpldl_{sig}", width="stretch")
                 devs_here = [d for v in devices.values() for d in v if getattr(d, "sig", None) == sig]
+                # runs (Keithley sheets): biases recorded in Settings, or entered here when missing
+                if c["meas_type"] in ("IdVg", "IdVd") and devs_here and "Vd" not in devs_here[0].mapping:
+                    sheets = []
+                    for d in devs_here:
+                        for r in getattr(d, "runs", []):
+                            if r["sheet"] not in sheets:
+                                sheets.append(r["sheet"])
+                    if sheets:
+                        rec = {s: [r["bias"].get("Vd") for d in devs_here for r in d.runs
+                                   if r["sheet"] == s and r["source"].get("Vd") == "Settings"] for s in sheets}
+                        cur = c.get("run_bias", {})
+                        rb = pd.DataFrame({"Run (sheet)": sheets,
+                                           "Vd in Settings": [(f"{np.median(rec[s]):g} V in {len(rec[s])}/{len(devs_here)} files"
+                                                               if rec[s] else "not recorded") for s in sheets],
+                                           "Vd (V), fills missing": [cur.get(s, {}).get("Vd") for s in sheets]})
+                        st.markdown("**Drain bias per run.** These files have no Vd column; the agent read it from the "
+                                    "Keithley Settings sheet where recorded. Fill the runs it could not find.")
+                        ed_rb = st.data_editor(rb, hide_index=True, width="stretch", disabled=["Run (sheet)", "Vd in Settings"],
+                                               key=f"rb_{sig}_{abs(hash(rb.to_csv())) % 10**8}",
+                                               column_config={"Vd (V), fills missing": st.column_config.NumberColumn(format="%.4g")})
+                        new_rb = {r["Run (sheet)"]: {"Vd": float(r["Vd (V), fills missing"])}
+                                  for _, r in ed_rb.iterrows() if pd.notna(r["Vd (V), fills missing"])}
+                        if new_rb != cur:
+                            c["run_bias"] = new_rb
+                            log("Run bias", f"{pf0.name} layout: user set Vd for {', '.join(f'{k}={v['Vd']:g} V' for k, v in new_rb.items())}")
+                            st.rerun()
                 if devs_here:
                     st.dataframe(pd.DataFrame({"Device": [d.name for d in devs_here],
                                                "Sweeps": [len(d.sweeps) for d in devs_here],
@@ -360,59 +454,84 @@ with tabs[1]:
     g = ss.geo
     if not present:
         st.info("Load data first.")
-    if any(t in present for t in ("IdVg", "IdVd")):
-        st.subheader("Transistors")
-        bound(st, "radio", "Structure", "structure", options=["Planar", "FinFET", "GAA nanosheet"], horizontal=True)
-        cols = st.columns(4)
-        bound(cols[0], "number_input", "Gate length L (µm)", "L", min_value=1e-4, format="%.4g")
-        if g["structure"] == "Planar":
-            bound(cols[1], "number_input", "Width W (µm)", "W", min_value=1e-4, format="%.4g")
-            formula = "W_eff = W"
-        elif g["structure"] == "FinFET":
-            bound(cols[1], "number_input", "Fin height (nm)", "Hfin", min_value=0.1)
-            bound(cols[2], "number_input", "Fin width (nm)", "Wfin", min_value=0.1)
-            bound(cols[3], "number_input", "Number of fins", "Nfin", min_value=1, step=1)
-            formula = "W_eff = N_fin · (2·H_fin + W_fin)"
-        else:
-            bound(cols[1], "number_input", "Sheet width (nm)", "Wsh", min_value=0.1)
-            bound(cols[2], "number_input", "Sheet thickness (nm)", "Tsh", min_value=0.1)
-            bound(cols[3], "number_input", "Number of sheets", "Nsheet", min_value=1, step=1)
-            formula = "W_eff = N_sheet · 2 · (W_sheet + T_sheet)"
-        weff = pipeline.w_eff_um(g)
-        st.markdown(f"**W_eff = {weff:.4g} µm**  ·  W/L = {weff / g['L']:.4g}  ·  {formula}. "
-                    "Currents are reported per µm of W_eff; Vth,cc uses Id = I0·W_eff/L.")
+    else:
+        st.caption("W, L, fin width and area are read from the file names where present (e.g. `W=10um_L=500nm_FinW=50nm`, "
+                   "`20x20um`). Check them in the table, set the structure and material, and fill what is missing.")
+    has_fet = any(t in present for t in ("IdVg", "IdVd"))
+    has_cap = any(t in present for t in ("CV", "Other"))
+    if has_fet:
+        st.subheader("Transistor structures")
+        c1, c2 = st.columns(2)
+        with c1:
+            st.markdown("**FinFET**: W_eff = N_fin·(2·H_fin + W_fin), N_fin = ⌊W/pitch⌋")
+            f1, f2, f3 = st.columns(3)
+            bound(f1, "number_input", "Fin height H_fin (nm)", "Hfin", min_value=0.0, help="0 = not set")
+            bound(f2, "number_input", "Fin pitch (nm)", "pitch", min_value=0.0, help="0 = not set")
+            bound(f3, "number_input", "Fin width (nm), if not in name", "Wfin", min_value=0.1)
+            if g["Hfin"] <= 0 or g["pitch"] <= 0:
+                st.warning("Enter fin height and pitch to normalize FinFETs per W_eff; until then they use the drawn W.")
+        with c2:
+            st.markdown("**GAA nanosheet**: W_eff = N_sheet·2·(W_sheet + T_sheet)")
+            n1, n2, n3 = st.columns(3)
+            bound(n1, "number_input", "Sheet width (nm)", "Wsh", min_value=0.1)
+            bound(n2, "number_input", "Sheet thickness (nm)", "Tsh", min_value=0.1)
+            bound(n3, "number_input", "Sheets", "Nsheet", min_value=1, step=1)
         bound(st, "radio", "Polarity", "polarity", options=["auto", "n", "p"], horizontal=True)
-    if any(t in present for t in ("CV", "Other")):
-        st.subheader("Capacitors")
-        bound(st, "radio", "Electrode", "cap_shape", options=["Square / rectangle (L × W)", "Circle (diameter)"], horizontal=True)
+    if has_cap:
+        st.subheader("Capacitor default (used when the file name has no size)")
         cols = st.columns(4)
+        bound(cols[0], "radio", "Electrode", "cap_shape", options=["Square / rectangle (L × W)", "Circle (diameter)"])
         if g["cap_shape"].startswith("Circle"):
-            bound(cols[0], "number_input", "Diameter (µm)", "D_um", min_value=0.01)
+            bound(cols[1], "number_input", "Diameter (µm)", "D_um", min_value=0.01)
         else:
-            bound(cols[0], "number_input", "L (µm)", "Lc_um", min_value=0.01)
-            bound(cols[1], "number_input", "W (µm)", "Wc_um", min_value=0.01)
-        bound(cols[2], "selectbox", "Semiconductor", "semi", options=list(SEMICONDUCTOR_EPS) + ["custom"])
-        if g["semi"] == "custom":
-            bound(cols[3], "number_input", "ε_s (relative)", "eps", min_value=1.0)
-        else:
-            g["eps"] = SEMICONDUCTOR_EPS[g["semi"]]
-            cols[3].metric("ε_s", f"{g['eps']}")
-        a = pipeline.area_cm2(g)
-        st.markdown(f"**Area = {a * 1e8:.4g} µm² = {a:.3e} cm²** · ε_s = {g['eps']} (used for doping and V_FB).")
+            bound(cols[1], "number_input", "L (µm)", "Lc_um", min_value=0.01)
+            bound(cols[2], "number_input", "W (µm)", "Wc_um", min_value=0.01)
+        st.caption("Material per device below: Si, Ge, GaAs (bulk depletion analysis: doping, V_FB) or "
+                   "AOS / thin film (no bulk analysis; V_mid, C/A, CET, hysteresis, dispersion).")
     if present:
-        with st.expander("Per-device geometry (optional, overrides the values above)"):
-            alld = [d for t in present for d in devices[t]]
-            base = pd.DataFrame({"Device": [d.name for d in alld],
-                                 "W": [ss.dev_geo.get(d.name, {}).get("W") for d in alld],
-                                 "L": [ss.dev_geo.get(d.name, {}).get("L") for d in alld],
-                                 "Area_um2": [ss.dev_geo.get(d.name, {}).get("Area_um2") for d in alld]})
-            ed = st.data_editor(base, hide_index=True, disabled=["Device"], width="stretch",
-                                key=f"devgeo_{abs(hash(tuple(base['Device']))) % 10**8}",
-                                column_config={"W": st.column_config.NumberColumn("W_eff (µm)"),
-                                               "L": st.column_config.NumberColumn("L (µm)"),
-                                               "Area_um2": st.column_config.NumberColumn("Area (µm²)")})
-            ss.dev_geo = {r["Device"]: {k: (None if pd.isna(r[k]) else float(r[k])) for k in ("W", "L", "Area_um2")}
-                          for _, r in ed.iterrows()}
+        st.subheader("Per-device geometry")
+        alld = [d for t in present if t != "Other" for d in devices[t]]
+        b1, b2, b3, b4 = st.columns([2, 1.2, 1.2, 0.8])
+        patt = b1.text_input("Devices whose name contains", placeholder="e.g. vgs-id, FinW, Cgg")
+        set_s = b2.selectbox("Set structure", ["(keep)"] + STRUCTURES)
+        set_m = b3.selectbox("Set material", ["(keep)"] + list(MATERIALS))
+        if b4.button("Apply", width="stretch", disabled=not patt):
+            hit = [d.name for d in alld if patt.lower() in d.name.lower()]
+            for nme in hit:
+                o = ss.dev_geo.setdefault(nme, {})
+                if set_s != "(keep)":
+                    o["Structure"] = set_s
+                if set_m != "(keep)":
+                    o["Material"] = set_m
+            log("Geometry", f"Set {set_s if set_s != '(keep)' else ''} {set_m if set_m != '(keep)' else ''} "
+                            f"for {len(hit)} device(s) matching '{patt}'".replace("  ", " "))
+            st.rerun()
+        rows_g = []
+        for d in alld:
+            r = dev_geo_row(d)
+            rows_g.append({"Device": d.name, "Data": SHORT[d.meas_type], "Structure": r["Structure"],
+                           "Material": r["Material"], "W (µm)": r["W"], "L (µm)": r["L"], "Fin W (nm)": r["FinW"],
+                           "N_fin": r["Nfin"], "W_eff (µm)": r["W_eff"], "Area (µm²)": r["Area_um2"],
+                           "From file name": r["from_name"]})
+        base = pd.DataFrame(rows_g)
+        ed = st.data_editor(base, hide_index=True, width="stretch",
+                            key=f"devgeo_{abs(hash(base.to_csv())) % 10**9}",
+                            disabled=["Device", "Data", "N_fin", "W_eff (µm)", "From file name"],
+                            column_config={"Structure": st.column_config.SelectboxColumn(options=STRUCTURES, required=True),
+                                           "Material": st.column_config.SelectboxColumn(options=list(MATERIALS), required=True),
+                                           **{c: NUM for c in ("W (µm)", "L (µm)", "Fin W (nm)", "W_eff (µm)", "Area (µm²)")}})
+        changed = False
+        colmap = {"Structure": "Structure", "Material": "Material", "W (µm)": "W", "L (µm)": "L",
+                  "Fin W (nm)": "FinW", "Area (µm²)": "Area_um2"}
+        for (_, new), (_, old) in zip(ed.iterrows(), base.iterrows()):
+            for col, key in colmap.items():
+                a, b = new[col], old[col]
+                if (pd.isna(a) and pd.isna(b)) or a == b:
+                    continue
+                ss.dev_geo.setdefault(new["Device"], {})[key] = None if pd.isna(a) else (a if isinstance(a, str) else float(a))
+                changed = True
+        if changed:
+            st.rerun()
 
 # ---------------------------------------------------------------- tab 3
 screen_results = {}
@@ -456,7 +575,7 @@ with tabs[2]:
             rows_df, dev_df, flags, logs = run_type(mt, bdevs)
             gb = geo_by_dev(bdevs)
             W_ref = next(iter(gb.values()))["W"] if gb else None
-            fl, scores = pipeline.screen_devices(bdevs, mt, dev_df, flags, opts(), W_ref)
+            fl, scores = run_screen(mt, bdevs, dev_df, flags, W_ref)
             flagged = {k for k, v in fl.items() if v}
             screen_results.setdefault(mt, {}).update(fl)
             xl, yl = plots.axis_labels(mt, W_ref, next(iter(gb.values()))["area"] if gb else None)
@@ -469,7 +588,7 @@ with tabs[2]:
             for d in bdevs:
                 keep.setdefault(d.name, d.name not in flagged)
             show = pick_cols(dev_df, {"IdVg": ["Vth_cc", "SS_min", "Ion/Ioff", "DIBL", "MW"],
-                                      "IdVd": ["Id,sat", "Ron·W", "Ron"], "CV": ["C/A", "CET", "VFB", "N"]}[mt])
+                                      "IdVd": ["Id,sat", "Ron·W", "Ron"], "CV": ["C/A", "CET", "V_mid", "VFB", "N"]}[mt])
             tbl = pd.DataFrame({"Keep": [keep[d.name] for d in bdevs], "Device": [d.name for d in bdevs]})
             tbl = tbl.merge(dev_df[["device"] + show].rename(columns={"device": "Device"}), on="Device", how="left")
             tbl["Flags"] = ["; ".join(fl.get(d.name, [])) for d in bdevs]
@@ -509,8 +628,8 @@ with tabs[3]:
                 st.caption(f"Not available from these sweeps: {', '.join(missing)} "
                            "(DIBL needs two drain biases, MW a double sweep, dispersion two frequencies).")
             cols = ["device"] + [c for c in dev_df.columns if pipeline.base_name(c) in sel and dev_df[c].notna().any()]
-            if mt == "CV" and "substrate" in dev_df:
-                cols.insert(1, "substrate")
+            if mt == "CV" and "accumulation" in dev_df:
+                cols.insert(1, "accumulation")
             view = dev_df[cols]
             st.dataframe(view, hide_index=True, width="stretch", column_config=fmt_cols(view))
             if len(kept) > 1:
@@ -599,7 +718,8 @@ with tabs[4]:
                                           help="e.g. 1e-13 hides the instrument noise floor") or None
             if series:
                 fig = plots.publication_figure(series, xl, yl, logy=logy, linear_panel=lin_panel,
-                                               width_in=width_in, height_in=height_in, legend=legend, ymin=ymin)
+                                               width_in=width_in, height_in=height_in, legend=legend, ymin=ymin,
+                                               direct_labels=(mt == "IdVd" and color_mode == "family"))
         else:
             res = results.get(mt)
             if res is None:

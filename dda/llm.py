@@ -68,16 +68,19 @@ SYSTEM = ("You assist a semiconductor device-research group. You map parameter-a
           "or notes rather than guessing. Never invent numerical results.")
 
 
-def get_key(explicit: str | None = None) -> str | None:
-    if explicit:
-        return explicit
+def get_secret(name: str) -> str | None:
+    """Streamlit secret (hosted app: Settings > Secrets; local: .streamlit/secrets.toml) or environment variable."""
     try:
         import streamlit as st
-        if "ANTHROPIC_API_KEY" in st.secrets:
-            return st.secrets["ANTHROPIC_API_KEY"]
+        if name in st.secrets:
+            return str(st.secrets[name])
     except Exception:
         pass
-    return os.environ.get("ANTHROPIC_API_KEY")
+    return os.environ.get(name)
+
+
+def get_key(explicit: str | None = None) -> str | None:
+    return explicit or get_secret("ANTHROPIC_API_KEY")
 
 
 def _call(tool: dict, prompt: str, key: str, model: str) -> dict:
