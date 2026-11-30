@@ -218,8 +218,14 @@ def analyze_device(dev: Device, W_um: float | None, L_um: float | None, opts: di
             summary["DIBL (mV/V)"] = 1e3 * (lin["_v"] - sat["_v"]) / (vds[-1] - vds[0])
     # screening flags (physics checks; thresholds adjustable in the UI)
     ref = max(rows, key=lambda r: abs(r["Vd (V)"]) if np.isfinite(r["Vd (V)"]) else 0)
+    icrit = o["I0"] * ((W_um / L_um) if (W_um and L_um) else 1.0)
     if not np.isfinite(ref["_v"]):
-        summary["flags"].append("no turn-on at the Vth criterion")
+        if ref["_ioff"] > icrit:          # always above the criterion: the gate cannot switch the channel off
+            summary["flags"].append("no turn-off: Id stays above the Vth criterion over the whole sweep")
+        elif ref["_ion"] < icrit:
+            summary["flags"].append("no turn-on: Id never reaches the Vth criterion")
+        else:
+            summary["flags"].append("no Vth at the criterion (curve does not cross it cleanly)")
     if np.isfinite(ref["Ion/Ioff"]) and ref["Ion/Ioff"] < o.get("min_onoff", 1e3):
         summary["flags"].append(f"poor switching (Ion/Ioff = {ref['Ion/Ioff']:.1e})")
     if np.isfinite(ref["Ig_max (A)"]) and ref["Ig_max (A)"] > 0.01 * ref["_ion"]:
@@ -228,7 +234,6 @@ def analyze_device(dev: Device, W_um: float | None, L_um: float | None, opts: di
     if np.isfinite(ref["SS_min (mV/dec)"]) and ref["SS_min (mV/dec)"] < limit:
         summary["flags"].append(f"SS below {limit:.1f} mV/dec: check noise floor or hysteresis")
     low = min(rows, key=lambda r: abs(r["Vd (V)"]) if np.isfinite(r["Vd (V)"]) else 9)
-    icrit = o["I0"] * ((W_um / L_um) if (W_um and L_um) else 1.0)
     if len(rows) > 1 and icrit > 0.1 * low["_ion"]:
         summary["notes"].append(f"Vth_cc criterion ({icrit:.1e} A) is within a decade of Ion at |Vd| = "
                                 f"{abs(low['Vd (V)'])} V; a lower I0 keeps it in subthreshold (affects DIBL).")

@@ -170,6 +170,9 @@ def publication_figure(series: list[Series], xlabel: str, ylabel: str, logy: boo
         if legend and len(labels) > 1:
             if direct_labels and len(labels) <= 10:
                 ax = axes[0]
+                if not logy:                                     # headroom so the top label stays inside the frame
+                    lo, hi = ax.get_ylim()
+                    ax.set_ylim(lo, hi + 0.12 * (hi - lo))
                 for s in series:
                     if s.dash or s.label not in labels:
                         continue

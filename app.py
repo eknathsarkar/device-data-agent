@@ -312,8 +312,9 @@ with tabs[0]:
             groups.setdefault(pf.signature, []).append(pf)
         devices = build_devices()
         counts = ", ".join(f"{len(v)} {SHORT[k]}" for k, v in devices.items() if v)
-        st.success(f"{len(ss.files)} files → {sum(len(v) for v in devices.values())} devices ({counts}). "
-                   f"{len(groups)} distinct file layouts. Check each layout below.")
+        nf, nd, nl = len(ss.files), sum(len(v) for v in devices.values()), len(groups)
+        st.success(f"{nf} file{'s' if nf != 1 else ''} → {nd} device{'s' if nd != 1 else ''} ({counts}). "
+                   f"{nl} distinct file layout{'s' if nl != 1 else ''}. Check each layout below.")
         for sig, pfs in groups.items():
             pf0, c = pfs[0], ss.cfg[sig]
             names = ", ".join(p.name for p in pfs[:3]) + (f" … (+{len(pfs) - 3})" if len(pfs) > 3 else "")

@@ -80,7 +80,7 @@ All curves of a batch are overlaid; blue passed the checks, red was flagged. A d
 
 | Check | Rule |
 |---|---|
-| No turn-on | Id never reaches the Vth criterion |
+| No turn-on / no turn-off | Id never reaches the Vth criterion, or never drops below it, within the sweep |
 | Poor switching | Ion/Ioff below the threshold in the sidebar (default 10³) |
 | Gate leakage | max \|Ig\| above 1 % of Ion |
 | Weak C modulation | Cmin/Cacc above 0.8 (leaky or shorted capacitor) |
