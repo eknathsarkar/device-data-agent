@@ -8,3 +8,6 @@ venv/
 data/
 private/
 *.opju
+
+# outputs of tests/realdata_report.py (derived from lab data)
+tests/_*.csv
