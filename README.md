@@ -1,5 +1,7 @@
 # Device Data Agent
 
+**Open the app:** <https://device-data-agent.streamlit.app> · **User guide:** [docs/USER_GUIDE.md](docs/USER_GUIDE.md)
+
 From raw parameter-analyzer files to extracted device parameters and publication-ready figures, in one tool.
 Built for the device research group workflow (ECE 8803 *AI for Semiconductors*, Fall 2026 final project).
 
@@ -20,6 +22,8 @@ The LLM never produces numbers: it only proposes column mappings and analysis pl
 
 ## Run locally
 
+Windows: double-click **`Run locally.bat`** (installs the packages on first start). Or:
+
 ```bash
 git clone https://github.com/<owner>/device-data-agent.git
 cd device-data-agent
@@ -33,7 +37,7 @@ Origin export: Windows + Origin 2021 or later, `pip install originpro` (included
 
 ## Shared deployment
 
-The app is hosted on Streamlit Community Cloud from this repository. Community Cloud watches the repo, so every `git push` to `main` updates the shared app; group members just reload the link. Files uploaded to the hosted app are processed on the server; for unpublished data, run it locally (same code, `git pull` to update).
+The app is hosted on Streamlit Community Cloud from this repository (<https://device-data-agent.streamlit.app>). Community Cloud watches the repo, so every `git push` to `main` updates the shared app; group members just reload the link. On Windows, **`Publish update.bat`** runs the tests, commits and pushes in one step. Files uploaded to the hosted app are processed on the server; for unpublished data, run it locally (same code, `git pull` to update).
 
 ## Tests
 
