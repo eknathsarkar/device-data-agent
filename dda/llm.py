@@ -1,0 +1,107 @@
+"""Optional LLM layer (Claude API). The app runs fully without it.
+
+The LLM only *proposes*: a column mapping for an unknown file layout, or an analysis plan for a
+measurement described in words. Its output is constrained to a JSON schema (tool use), shown to the
+user for confirmation, and executed by the deterministic code in this package. It never produces
+numerical results.
+
+Key lookup order: explicit argument -> Streamlit secrets -> environment variable ANTHROPIC_API_KEY.
+"""
+from __future__ import annotations
+
+import json
+import os
+
+DEFAULT_MODEL = "claude-sonnet-5-5"
+CANONICAL_ENUM = ["Vg", "Vd", "Vs", "Vb", "Id", "Ig", "Is", "Ib", "V", "I", "C", "G", "D", "f", "P", "t", "ignore"]
+
+MAPPING_TOOL = {
+    "name": "report_mapping",
+    "description": "Report how each column of a parameter-analyzer export maps to canonical quantities.",
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "columns": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "header": {"type": "string", "description": "column header exactly as in the file"},
+                        "canonical": {"type": "string", "enum": CANONICAL_ENUM},
+                        "unit": {"type": "string", "description": "unit of the raw numbers (A, uA, nA, V, mV, F, pF, nF, Hz, kHz, S); empty if SI"},
+                    },
+                    "required": ["header", "canonical"],
+                },
+            },
+            "measurement_type": {"type": "string", "enum": ["IdVg", "IdVd", "CV", "Other"]},
+            "reasoning": {"type": "string", "description": "one or two sentences on the evidence used"},
+        },
+        "required": ["columns", "measurement_type", "reasoning"],
+    },
+}
+
+PLAN_TOOL = {
+    "name": "analysis_plan",
+    "description": "Turn a free-text description of an electrical measurement into a plotting/extraction plan.",
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "x": {"type": "string", "description": "column to use as x (canonical name or header)"},
+            "y": {"type": "string", "description": "column to use as y (canonical name or header)"},
+            "y_scale": {"type": "string", "enum": ["linear", "log"]},
+            "abs_y": {"type": "boolean", "description": "plot |y| (true for currents on a log axis)"},
+            "x_label": {"type": "string", "description": "axis label with unit, e.g. 'V (V)'"},
+            "y_label": {"type": "string", "description": "axis label with unit, e.g. 'P (µC/cm²)'"},
+            "analysis": {"type": "string", "enum": ["PV", "IV", "none"],
+                         "description": "PV: ferroelectric P–V loop (Pr, Vc); IV: two-terminal leakage (J at a bias); none: plot only"},
+            "thickness_nm": {"type": "number", "description": "film thickness if stated (for Ec = Vc / t)"},
+            "area_um2": {"type": "number", "description": "device area if stated"},
+            "notes": {"type": "string", "description": "one or two sentences: assumptions and caveats"},
+        },
+        "required": ["x", "y", "y_scale", "abs_y", "x_label", "y_label", "analysis", "notes"],
+    },
+}
+
+SYSTEM = ("You assist a semiconductor device-research group. You map parameter-analyzer exports "
+          "(Keysight B1500, Keithley 4200, custom scripts) to canonical quantities and plan analyses. "
+          "Use only evidence in the headers, units and numbers shown. If unsure, say so in the reasoning "
+          "or notes rather than guessing. Never invent numerical results.")
+
+
+def get_key(explicit: str | None = None) -> str | None:
+    if explicit:
+        return explicit
+    try:
+        import streamlit as st
+        if "ANTHROPIC_API_KEY" in st.secrets:
+            return st.secrets["ANTHROPIC_API_KEY"]
+    except Exception:
+        pass
+    return os.environ.get("ANTHROPIC_API_KEY")
+
+
+def _call(tool: dict, prompt: str, key: str, model: str) -> dict:
+    import anthropic
+    client = anthropic.Anthropic(api_key=key)
+    resp = client.messages.create(
+        model=model, max_tokens=1500, system=SYSTEM, tools=[tool],
+        tool_choice={"type": "tool", "name": tool["name"]},
+        messages=[{"role": "user", "content": prompt}],
+    )
+    for block in resp.content:
+        if getattr(block, "type", "") == "tool_use":
+            return dict(block.input)
+    raise RuntimeError("The model returned no structured answer.")
+
+
+def propose_mapping(filename: str, preview: str, key: str, model: str = DEFAULT_MODEL) -> dict:
+    prompt = (f"File: {filename}\nFirst rows (header first):\n```\n{preview}\n```\n"
+              "Map every column. Use 'ignore' for derived quantities (gm, SS, log, sqrt) and bookkeeping columns.")
+    return _call(MAPPING_TOOL, prompt, key, model)
+
+
+def propose_plan(description: str, columns: list[str], preview: str, key: str, model: str = DEFAULT_MODEL) -> dict:
+    prompt = (f"Measurement description from the researcher:\n\"{description}\"\n\n"
+              f"Available columns: {json.dumps(columns)}\nFirst rows:\n```\n{preview}\n```\n"
+              "Choose x and y from the available columns and the analysis that matches the description.")
+    return _call(PLAN_TOOL, prompt, key, model)

@@ -1,0 +1,10 @@
+streamlit>=1.50
+numpy>=1.26
+pandas>=2.1
+scipy>=1.11
+matplotlib>=3.8
+plotly>=5.20
+openpyxl>=3.1
+xlrd>=2.0
+anthropic>=0.40
+originpro>=1.1; platform_system == "Windows"
