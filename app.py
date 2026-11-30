@@ -449,36 +449,41 @@ with tabs[2]:
                     st.dataframe(pd.DataFrame([res]), hide_index=True, width="stretch",
                                  column_config={k: NUM for k in res})
             continue
-        rows_df, dev_df, flags, logs = run_type(mt, devs)
-        gb = geo_by_dev(devs)
-        W_ref = next(iter(gb.values()))["W"] if gb else None
-        fl, scores = pipeline.screen_devices(devs, mt, dev_df, flags, opts(), W_ref,
-                                             group_of={d.name: getattr(d, "sig", "all") for d in devs})
-        flagged = {k for k, v in fl.items() if v}
-        screen_results[mt] = fl
-        xl, yl = plots.axis_labels(mt, W_ref, next(iter(gb.values()))["area"] if gb else None)
-        ser = plots.device_series(devs, mt, color_mode="screen", flagged=flagged, geo_by_dev=gb, show_return=False)
-        st.plotly_chart(plots.plotly_figure(ser, xl, yl, logy=(mt == "IdVg"), height=380), width="stretch", key=f"scr_{mt}")
-        st.caption(f"Blue: passed checks · Red: flagged ({len(flagged)}). Untick **Keep** to drop a device; flagged devices start unticked.")
         keep = ss.keep.setdefault(mt, {})
-        for d in devs:
-            keep.setdefault(d.name, d.name not in flagged)
-        show = pick_cols(dev_df, {"IdVg": ["Vth_cc", "SS_min", "Ion/Ioff", "DIBL", "MW"],
-                                  "IdVd": ["Id,sat", "Ron·W", "Ron"], "CV": ["C/A", "CET", "VFB", "N"]}[mt])
-        tbl = pd.DataFrame({"Keep": [keep[d.name] for d in devs], "Device": [d.name for d in devs]})
-        tbl = tbl.merge(dev_df[["device"] + show].rename(columns={"device": "Device"}), on="Device", how="left")
-        tbl["Flags"] = ["; ".join(fl.get(d.name, [])) for d in devs]
-        ed = st.data_editor(tbl, hide_index=True, width="stretch",
-                            key=f"keep_{mt}_{abs(hash(tuple(tbl['Device']))) % 10**8}",
-                            disabled=[c for c in tbl.columns if c != "Keep"],
-                            column_config={**{c: NUM for c in show}, "Keep": st.column_config.CheckboxColumn(width="small"),
-                                           "Flags": st.column_config.TextColumn(width="large")})
-        for _, r in ed.iterrows():
-            if keep.get(r["Device"]) != bool(r["Keep"]):
-                keep[r["Device"]] = bool(r["Keep"])
-                log("Screen", f"{r['Device']}: {'kept' if r['Keep'] else 'dropped'} by user")
-        for d in flagged:
-            log("Screen", f"{d}: flagged — {'; '.join(fl[d])}")
+        for bi, (blabel, bdevs) in enumerate(batches(devs)):
+            if len(batches(devs)) > 1:
+                st.markdown(f"**Batch {bi + 1}:** {blabel}")
+            rows_df, dev_df, flags, logs = run_type(mt, bdevs)
+            gb = geo_by_dev(bdevs)
+            W_ref = next(iter(gb.values()))["W"] if gb else None
+            fl, scores = pipeline.screen_devices(bdevs, mt, dev_df, flags, opts(), W_ref)
+            flagged = {k for k, v in fl.items() if v}
+            screen_results.setdefault(mt, {}).update(fl)
+            xl, yl = plots.axis_labels(mt, W_ref, next(iter(gb.values()))["area"] if gb else None)
+            ser = plots.device_series(bdevs, mt, color_mode="screen", flagged=flagged, geo_by_dev=gb, show_return=False)
+            st.plotly_chart(plots.plotly_figure(ser, xl, yl, logy=(mt == "IdVg"), height=360 if len(bdevs) > 2 else 300),
+                            width="stretch", key=f"scr_{mt}_{bi}")
+            if len(bdevs) > 1:
+                st.caption(f"Blue: passed checks · Red: flagged ({len(flagged)}). Untick **Keep** to drop a device; "
+                           "flagged devices start unticked. Statistics are computed within this batch.")
+            for d in bdevs:
+                keep.setdefault(d.name, d.name not in flagged)
+            show = pick_cols(dev_df, {"IdVg": ["Vth_cc", "SS_min", "Ion/Ioff", "DIBL", "MW"],
+                                      "IdVd": ["Id,sat", "Ron·W", "Ron"], "CV": ["C/A", "CET", "VFB", "N"]}[mt])
+            tbl = pd.DataFrame({"Keep": [keep[d.name] for d in bdevs], "Device": [d.name for d in bdevs]})
+            tbl = tbl.merge(dev_df[["device"] + show].rename(columns={"device": "Device"}), on="Device", how="left")
+            tbl["Flags"] = ["; ".join(fl.get(d.name, [])) for d in bdevs]
+            ed = st.data_editor(tbl, hide_index=True, width="stretch",
+                                key=f"keep_{mt}_{bi}_{abs(hash(tuple(tbl['Device']))) % 10**8}",
+                                disabled=[c for c in tbl.columns if c != "Keep"],
+                                column_config={**fmt_cols(tbl[show]), "Keep": st.column_config.CheckboxColumn(width="small"),
+                                               "Flags": st.column_config.TextColumn(width="large")})
+            for _, r in ed.iterrows():
+                if keep.get(r["Device"]) != bool(r["Keep"]):
+                    keep[r["Device"]] = bool(r["Keep"])
+                    log("Screen", f"{r['Device']}: {'kept' if r['Keep'] else 'dropped'} by user")
+            for d in flagged:
+                log("Screen", f"{d}: flagged — {'; '.join(fl[d])}")
 
 # ---------------------------------------------------------------- tab 4
 results = {}
