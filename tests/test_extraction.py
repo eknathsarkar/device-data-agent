@@ -106,7 +106,7 @@ def test_cv_ptype():
     rows, summ = extract_cv.analyze_device(dev, area_cm2=1e-4)
     r = next(r for r in rows if r["f (Hz)"] == 1e5)
     t = TRUTH["CV"]
-    assert r["substrate"] == "p-type"
+    assert r["accumulation"].endswith("(p-type)")
     exp_cet = cet_model(t, np.arange(-2.0, 1.505, 0.01))
     assert abs(r["CET (nm)"] - exp_cet) / exp_cet < 0.005, (r["CET (nm)"], exp_cet)
     assert r["CET (nm)"] > t["eot_nm"]
@@ -121,7 +121,7 @@ def test_cv_ntype_keithley():
     t = TRUTH["CV_CVU"]
     rows, _ = extract_cv.analyze_device(dev, area_cm2=t["area_cm2"])
     r = rows[0]
-    assert r["substrate"] == "n-type"
+    assert r["accumulation"].endswith("(n-type)")
     assert abs(r["N (cm^-3)"] / t["N"] - 1) < 0.10, r["N (cm^-3)"]
     assert abs(r["VFB (V)"] - t["vfb"]) < 0.05, r["VFB (V)"]
     exp_cet = cet_model(t, np.arange(-1.5, 2.005, 0.02))

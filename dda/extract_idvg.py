@@ -8,9 +8,11 @@ Ortiz-Conde et al., Microelectron. Reliab. 42, 583 (2002)):
   Vth (max-gm):  linear region (|Vd| <= lin_vd): extrapolate Id at max gm to Id = 0, then subtract |Vd|/2.
                  saturation: extrapolate sqrt(Id) at its max slope to zero.
   Vth (cc):      Vg at Id = I0 · W/L (constant-current criterion; I0 user-set, default 100 nA).
-  SS:            min of dVg/dlog10(Id) from a local linear fit (>= 50 mV span), between 100x the noise floor
-                 and the Vth current; also the smallest Vg span that raises Id by one decade (SS_1dec).
-  DIBL:          (Vth,cc(lin) - Vth,cc(sat)) / (|Vd,sat| - |Vd,lin|)   [mV/V]
+  SS:            min of dVg/dlog10(Id) from local linear fits (>= 50 mV span) where log Id rises monotonically
+                 and straight (rejects noise floor and leakage plateaus), below the Vth current; also the
+                 smallest Vg span that raises Id by one decade (SS_1dec).
+  DIBL:          (Vth,cc(lin) - Vth,cc(sat)) / (|Vd,sat| - |Vd,lin|)   [mV/V]; only for |Vd,lin| <= 0.2 V,
+                 |Vd,sat| >= 0.5 V and hysteresis < 0.1 V.
   Hysteresis:    Vth,cc(off->on) - Vth,cc(on->off) on the n-equivalent axis.
 """
 from __future__ import annotations
@@ -81,13 +83,30 @@ def vth_max_gm(v, i, vd_abs, lin_vd, step):
     return float(v[k] - rs[k] / g2[k]), float(np.max(gm)), "sqrt(Id) extrapolation (saturation)"
 
 
-def subthreshold_swing(v, i, i_hi, step, floor_factor=100.0):
+def current_floor(i: np.ndarray) -> tuple[float, bool]:
+    """Lowest current level of a sweep and whether it is noise-dominated.
+    The floor is the median |Id| around the minimum of a rolling median of log|Id| (so a GIDL rise elsewhere
+    does not matter); it is 'noisy' when point-to-point scatter there exceeds 0.05 decade."""
+    li = np.log10(np.clip(i, 1e-18, None))
+    n = li.size
+    w = max(5, n // 20) | 1
+    pad = np.pad(li, w // 2, mode="edge")
+    roll = np.array([np.median(pad[k:k + w]) for k in range(n)])
+    k0 = int(np.argmin(roll))
+    a, b = max(0, k0 - w), min(n, k0 + w + 1)
+    floor = float(np.median(i[a:b]))
+    scatter = float(np.median(np.abs(np.diff(li[a:b])))) if b - a > 2 else 0.0
+    return max(floor, 1e-16), scatter > 0.05
+
+
+def subthreshold_swing(v, i, i_hi, step, max_resid=0.03):
     """Returns (SS_min, SS_1dec, window) in mV/dec.
-    The fit region starts `floor_factor` above the noise floor: near the floor, additive noise makes
-    local slopes scatter and the minimum over many windows is biased low."""
-    # noise floor = median |Id| over the deepest-off 10% of the sweep (v is ascending, off-state first)
-    floor = float(np.median(i[: max(5, i.size // 10)]))
-    lo = floor_factor * max(floor, 1e-15)
+    Local fits span >= 50 mV and are accepted only where log10|Id| rises monotonically and is straight
+    (residual std <= max_resid decades). The window starts 100x above a noisy current floor (noise makes
+    local slopes scatter and biases their minimum low) or 3x above a smooth leakage plateau, and ends at
+    the Vth current."""
+    floor, noisy = current_floor(i)
+    lo = (100.0 if noisy else 3.0) * floor
     if not np.isfinite(i_hi) or i_hi <= lo:
         return np.nan, np.nan, (lo, i_hi)
     li = np.log10(np.clip(i, 1e-30, None))
@@ -95,10 +114,10 @@ def subthreshold_swing(v, i, i_hi, step, floor_factor=100.0):
     best = np.inf
     for k in range(v.size - w + 1):
         seg = slice(k, k + w)
-        if np.any(i[seg] <= lo) or np.any(i[seg] >= i_hi):
+        if np.any(i[seg] <= lo) or np.any(i[seg] >= i_hi) or np.any(np.diff(li[seg]) <= 0):
             continue
-        slope = np.polyfit(v[seg], li[seg], 1)[0]
-        if slope > 0:
+        slope, icpt = np.polyfit(v[seg], li[seg], 1)
+        if slope > 0 and np.std(li[seg] - (slope * v[seg] + icpt)) <= max_resid:
             best = min(best, 1e3 / slope)
     # smallest span for one decade inside [lo, i_hi]
     run = np.maximum.accumulate(li)
@@ -184,12 +203,18 @@ def analyze_device(dev: Device, W_um: float | None, L_um: float | None, opts: di
                 r["Hysteresis"] = ("Vth lower on return: ferroelectric-like (or mobile ions)" if mw > 0.02 else
                                    "Vth higher on return: charge-trapping-like" if mw < -0.02 else "negligible")
         rows.append(r)
-    summary = {"polarity": pol, "flags": []}
+    summary = {"polarity": pol, "flags": [], "notes": []}
     vds = sorted({abs(r["Vd (V)"]) for r in rows if np.isfinite(r["Vd (V)"])})
     if len(vds) >= 2:
         lin = next(r for r in rows if abs(r["Vd (V)"]) == vds[0])
         sat = next(r for r in rows if abs(r["Vd (V)"]) == vds[-1])
-        if np.isfinite(lin["_v"]) and np.isfinite(sat["_v"]):
+        mw = max((abs(r.get("MW (V)", 0.0)) for r in rows if np.isfinite(r.get("MW (V)", 0.0))), default=0.0)
+        if vds[0] > o["lin_vd"] or vds[-1] < o.get("dibl_min_vd", 0.5):
+            summary["notes"].append(f"DIBL not reported: needs |Vd| ≤ {o['lin_vd']} V and ≥ {o.get('dibl_min_vd', 0.5)} V "
+                                    f"(have {vds[0]:g} and {vds[-1]:g} V).")
+        elif mw > 0.1:
+            summary["notes"].append(f"DIBL not reported: hysteresis {mw:.2f} V makes Vth depend on sweep history.")
+        elif np.isfinite(lin["_v"]) and np.isfinite(sat["_v"]):
             summary["DIBL (mV/V)"] = 1e3 * (lin["_v"] - sat["_v"]) / (vds[-1] - vds[0])
     # screening flags (physics checks; thresholds adjustable in the UI)
     ref = max(rows, key=lambda r: abs(r["Vd (V)"]) if np.isfinite(r["Vd (V)"]) else 0)
@@ -205,6 +230,6 @@ def analyze_device(dev: Device, W_um: float | None, L_um: float | None, opts: di
     low = min(rows, key=lambda r: abs(r["Vd (V)"]) if np.isfinite(r["Vd (V)"]) else 9)
     icrit = o["I0"] * ((W_um / L_um) if (W_um and L_um) else 1.0)
     if len(rows) > 1 and icrit > 0.1 * low["_ion"]:
-        summary["notes"] = [f"Vth_cc criterion ({icrit:.1e} A) is within a decade of Ion at |Vd| = "
-                            f"{abs(low['Vd (V)'])} V; a lower I0 keeps it in subthreshold (affects DIBL)."]
+        summary["notes"].append(f"Vth_cc criterion ({icrit:.1e} A) is within a decade of Ion at |Vd| = "
+                                f"{abs(low['Vd (V)'])} V; a lower I0 keeps it in subthreshold (affects DIBL).")
     return rows, summary

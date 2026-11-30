@@ -60,6 +60,8 @@ class Device:
     mapping: dict              # canonical -> original header
     notes: list[str] = field(default_factory=list)
     data: pd.DataFrame | None = None   # full canonical table before splitting
+    runs: list = field(default_factory=list)   # per-sheet runs with recovered biases
+    geo: dict = field(default_factory=dict)    # geometry parsed from the file name
 
 
 def _fmt(v) -> str:

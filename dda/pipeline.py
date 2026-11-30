@@ -11,7 +11,8 @@ from . import extract_cv, extract_idvd, extract_idvg, extract_other, screen
 KEY_PARAMS = {
     "IdVg": ["Vth_cc", "Vth_gm", "SS_min", "SS_1dec", "gm_max", "Ion", "Ioff", "Ion/Ioff", "Ig_max", "MW", "DIBL"],
     "IdVd": ["Id,sat", "gds", "ro", "Ron", "Ron·W"],
-    "CV": ["C/A", "CET", "Cmin/Cacc", "N", "VFB", "Hysteresis ΔV", "D (acc)", "Cacc dispersion"],
+    "CV": ["C/A", "CET", "Cmin/Cacc", "V_mid", "N", "N_Cmin", "VFB", "Hysteresis ΔV", "D (acc)", "Cacc dispersion",
+           "ΔV_mid, f_max − f_min"],
 }
 OUTLIER_COLS = {"IdVg": ["Vth_cc", "SS_min", "Ion"], "IdVd": ["Id,sat", "Ron"], "CV": ["C/A", "VFB"]}
 LOG_PARAMS = ("Ion", "Ioff", "Ion/Ioff", "Id,sat", "N", "Ron", "ro")
@@ -58,28 +59,50 @@ def analyze(devices, mtype: str, geo_by_dev: dict, opts: dict):
             r, s = extract_idvd.analyze_device(d, g.get("W"), g.get("L"), opts)
             cond = "Vg (V)"
         elif mtype == "CV":
-            r, s = extract_cv.analyze_device(d, g.get("area"), opts.get("eps_s", 11.7), opts.get("T", 300.0),
-                                             opts.get("f_pref", 1e5), opts)
+            r, s = extract_cv.analyze_device(d, g.get("area"), g.get("eps", opts.get("eps_s", 11.7)),
+                                             opts.get("T", 300.0), opts.get("f_pref", 1e5), opts,
+                                             thin_film=bool(g.get("thin_film")))
             cond = "f (Hz)"
         else:
             continue
         flags[d.name] = list(s.get("flags", []))
         logs[d.name] = [x for x in [rr.get("_log") for rr in r] + [s.get("_log")] + s.get("notes", []) if x]
-        for rr in r:
-            rows.append({"device": d.name, **{k: v for k, v in rr.items() if not k.startswith("_")}})
-        wide = {"device": d.name}
-        conds = [rr.get(cond) for rr in r]
-        multi = len({c for c in conds if c is not None and not (isinstance(c, float) and np.isnan(c))}) > 1
+        seen_c: dict = {}
         for rr in r:
             c = rr.get(cond)
+            seen_c[c] = seen_c.get(c, 0) + 1
+            run = seen_c[c]
+            rows.append({"device": d.name, **({"run": run} if mtype == "IdVg" else {}),
+                         **{k: v for k, v in rr.items() if not k.startswith("_")}})
+        # summary row: which per-condition rows go in
+        if mtype == "IdVd" and r:
+            pick = [max(r, key=lambda rr: abs(rr.get(cond, 0)) if np.isfinite(rr.get(cond, np.nan)) else -1)]
+        elif mtype == "CV" and r:
+            fref = s.get("reference f (Hz)", opts.get("f_pref", 1e5))
+            pick = [min(r, key=lambda rr: abs(np.log10(rr[cond] / fref)) if rr[cond] and np.isfinite(rr[cond]) else 99)]
+        else:
+            pick = r
+        wide = {"device": d.name}
+        counts: dict = {}
+        for rr in pick:
+            counts[rr.get(cond)] = counts.get(rr.get(cond), 0) + 1
+        multi = len(pick) > 1
+        idx: dict = {}
+        for rr in pick:
+            c = rr.get(cond)
+            idx[c] = idx.get(c, 0) + 1
+            tag = ""
+            if multi and c is not None and np.isfinite(c):
+                tag = f" @{cond.split(' ')[0]}={c:g}" + (f" #{idx[c]}" if counts[c] > 1 else "")
+            elif mtype in ("IdVd", "CV") and c is not None and np.isfinite(c):
+                tag = f" @{cond.split(' ')[0]}={c:g}"
             for k, v in rr.items():
-                if k.startswith("_") or k in (cond, "sweep", "Hysteresis", "substrate"):
+                if k.startswith("_") or k in (cond, "sweep", "Hysteresis", "accumulation"):
                     continue
                 if isinstance(v, (int, float, np.floating)):
-                    key = f"{k} @{cond.split(' ')[0]}={c:g}" if multi and c is not None and np.isfinite(c) else k
-                    wide[key] = float(v)
+                    wide[k + tag] = float(v)
         if mtype == "CV" and r:
-            wide["substrate"] = r[0].get("substrate")
+            wide["accumulation"] = r[0].get("accumulation")
         for k, v in s.items():
             if k in ("flags", "notes", "polarity") or k.startswith("_"):
                 continue

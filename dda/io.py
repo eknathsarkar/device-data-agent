@@ -313,6 +313,169 @@ def save_template(signature: str, template: dict, folder: str | Path) -> Path:
     return f
 
 
+# ----------------------------------------------------------------- Keithley 4200 workbooks (Clarius / KITE)
+def _num(s) -> float:
+    """'1.5V' -> 1.5, '1M' -> 1e6, '100K' -> 1e5, '' -> nan."""
+    s = str(s).strip()
+    m = re.match(r"^([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?)\s*([kKmMuUnNpP]?)", s)
+    if not m:
+        return np.nan
+    mult = {"k": 1e3, "K": 1e3, "M": 1e6, "m": 1e-3, "u": 1e-6, "U": 1e-6, "n": 1e-9, "N": 1e-9,
+            "p": 1e-12, "P": 1e-12, "": 1.0}[m.group(2)]
+    return float(m.group(1)) * mult
+
+
+def keithley_settings(rows) -> list[dict]:
+    """Parse a Clarius/KITE 'Settings' sheet into run blocks, newest first.
+    Each block: {'title', 'terminals', 'names', 'modes', 'start', 'stop', 'step', 'dual', 'freq', 'executed'}."""
+    blocks, cur, title = [], None, ""
+    n = len(rows)
+    for i, r in enumerate(rows):
+        key = (r[0] if r else "").strip()
+        vals = [c.strip() for c in r[1:] if c and c.strip() != ""] if r else []
+        if key.startswith("====="):
+            if i + 2 < n and rows[i + 2] and rows[i + 2][0].strip().startswith("=====") and rows[i + 1]:
+                title = " ".join(c for c in rows[i + 1] if c).strip()
+            continue
+        if key == "Test Name":
+            cur = {"title": title, "test": vals[0] if vals else "", "terminals": [], "names": [], "modes": [],
+                   "start": [], "stop": [], "step": [], "dual": None, "freq": "", "executed": ""}
+            blocks.append(cur)
+            title = ""
+            continue
+        if cur is None:
+            continue
+        if key == "Device Terminal":
+            cur["terminals"] = vals
+        elif key == "Name":
+            cur["names"] = vals
+        elif key in ("Forcing Function", "Operation Mode"):
+            cur["modes"] = vals
+        elif key in ("Start/Level", "Start/Bias"):
+            cur["start"] = vals
+        elif key == "Stop":
+            cur["stop"] = vals
+        elif key == "Step":
+            cur["step"] = vals
+        elif key in ("Dual Sweep Mode", "Dual Sweep"):
+            cur["dual"] = bool(vals) and vals[0].lower().startswith("enab")
+        elif key == "Frequency" and vals:
+            cur["freq"] = vals[0]
+        elif key == "Last Executed" and vals:
+            cur["executed"] = vals[0]
+    return blocks
+
+
+def block_biases(b: dict) -> dict:
+    """Constant terminal voltages of one run: {'DrainV': 0.2, 'SourceV': 0.0}."""
+    terms, names, modes, start = b["terminals"], b["names"], b["modes"], b["start"]
+    if not names:
+        names = [f"{t}V" for t in terms]
+    idx = list(range(len(terms)))
+    if len(start) != len(terms):                       # Clarius lists values only for non-common terminals
+        idx = [k for k in idx if k < len(modes) and "common" not in modes[k].lower()]
+    out = {}
+    for j, k in enumerate(idx):
+        if j >= len(start) or k >= len(modes) or k >= len(names):
+            continue
+        if "bias" in modes[k].lower() or "level" in modes[k].lower():
+            v = _num(start[j])
+            if np.isfinite(v):
+                out[names[k]] = v
+    return out
+
+
+def _run_order(sheet: str):
+    s = sheet.strip()
+    if s.lower() == "data":
+        return (0, 0)
+    m = re.match(r"(?i)append\s*(\d+)$", s)
+    if m:
+        return (0, int(m.group(1)))
+    m = re.match(r"(?i)run\s*(\d+)$", s)
+    if m:
+        return (1, int(m.group(1)))
+    return (2, 0)
+
+
+def _assign_settings(sheet_names: list[str], blocks: list[dict]) -> dict:
+    """Map Settings blocks (newest first) to data sheets: by title ('Run939', 'Append 3') or by reverse run order."""
+    rev = sorted(sheet_names, key=_run_order, reverse=True)
+    out, ptr = {}, 0
+    for b in blocks:
+        t = b["title"].split("|")[0].strip()
+        target = None
+        if t:
+            cand = re.sub(r"\s+", "", t).lower()
+            target = next((s for s in sheet_names if re.sub(r"\s+", "", s).lower() == cand), None)
+        if target is None and ptr < len(rev):
+            target = rev[ptr]
+        if target is None:
+            break
+        out.setdefault(target, b)
+        if target in rev:
+            ptr = rev.index(target) + 1
+    return out
+
+
+def _merge_runs(sheet_tables: list[tuple[str, list[RawTable]]], settings: list[dict]) -> list[RawTable]:
+    """Tables with identical headers on different sheets are runs of one device: concatenate them in run order."""
+    groups: dict = {}
+    for sname, tbls in sheet_tables:
+        for t in tbls:
+            key = tuple(normalize(h) for h in t.headers)
+            groups.setdefault(key, []).append((sname, t))
+    assigned = _assign_settings([s for s, _ in sheet_tables], settings) if settings else {}
+    merged = []
+    for key, items in groups.items():
+        items = sorted(items, key=lambda it: _run_order(it[0]))
+        vals, runs, start = [], [], 0
+        for sname, t in items:
+            b = assigned.get(sname)
+            runs.append({"sheet": sname or "data", "rows": (start, start + len(t.values)),
+                         "bias": block_biases(b) if b else {}, "dual": b.get("dual") if b else None,
+                         "freq": b.get("freq", "") if b else "", "settings": b is not None})
+            vals.append(t.values)
+            start += len(t.values)
+        base = items[0][1]
+        label = "" if len(groups) == 1 else base.label
+        meta = dict(base.meta)
+        meta["runs"] = runs
+        merged.append(RawTable(label, base.headers, np.vstack(vals), meta))
+    return merged
+
+
+# ----------------------------------------------------------------- geometry from file names
+_GEO = {
+    "W": re.compile(r"(?<![A-Za-z])W\s*=?\s*(\d+(?:\.\d+)?)\s*(nm|um|µm)", re.I),
+    "L": re.compile(r"(?<![A-Za-z])L\s*=?\s*(\d+(?:\.\d+)?)\s*(nm|um|µm)", re.I),
+    "FinW": re.compile(r"Fin\s*W\s*=?\s*(\d+(?:\.\d+)?)\s*(nm|um|µm)", re.I),
+    "XY": re.compile(r"(?<![\d.])(\d+(?:\.\d+)?)\s*[xX×]\s*(\d+(?:\.\d+)?)\s*(nm|um|µm)"),
+}
+
+
+def geometry_from_name(name: str) -> dict:
+    """{'W_um', 'L_um', 'FinW_nm', 'Area_um2'} from names like 'IdVg_W=10um_L=1000nm_FinW=50nm' or 'CV 20x20um'."""
+    s = Path(name).stem
+    to_um = lambda v, u: float(v) * (1e-3 if u.lower() == "nm" else 1.0)
+    g = {}
+    m = _GEO["FinW"].search(s)
+    if m:
+        g["FinW_nm"] = to_um(m.group(1), m.group(2)) * 1e3
+    m = _GEO["W"].search(s)
+    if m:
+        g["W_um"] = to_um(m.group(1), m.group(2))
+    m = _GEO["L"].search(s)
+    if m:
+        g["L_um"] = to_um(m.group(1), m.group(2))
+    m = _GEO["XY"].search(s)
+    if m:
+        g["Area_um2"] = to_um(m.group(1), m.group(3)) * to_um(m.group(2), m.group(3))
+    elif "W_um" in g and "L_um" in g:
+        g["Area_um2"] = g["W_um"] * g["L_um"]          # gate area (e.g. Cgg of a transistor)
+    return g
+
+
 def parse_file(name: str, data: bytes, templates_dir: str | Path | None = None) -> ParsedFile:
     ext = Path(name).suffix.lower()
     notes, tables, b1500 = [], [], False
@@ -325,15 +488,29 @@ def parse_file(name: str, data: bytes, templates_dir: str | Path | None = None) 
             sheets = {"": _rows_from_text(_decode(data))}
     else:
         sheets = {"": _rows_from_text(_decode(data))}
+    settings = []
+    sheet_tables = []
     for sname, rows in sheets.items():
+        if sname and sname.strip().lower() == "settings":
+            settings = keithley_settings(rows)
+            continue
         if sname and SKIP_SHEETS.match(sname):
             continue
         prefix = f"{sname}:" if sname and len(sheets) > 1 else ""
         if any(r and r[0].strip() == "DataName" for r in rows[:20000]):
             b1500 = True
-            tables += _parse_b1500(rows, prefix)
+            sheet_tables.append((sname, _parse_b1500(rows, prefix)))
         else:
-            tables += _parse_generic(rows, prefix)
+            sheet_tables.append((sname, _parse_generic(rows, prefix)))
+    if b1500:
+        tables = [t for _, ts in sheet_tables for t in ts]
+    else:
+        tables = _merge_runs(sheet_tables, settings)
+        nruns = sum(len(t.meta.get("runs", [])) for t in tables)
+        if nruns > len(tables):
+            notes.append(f"Merged {nruns} runs (sheets) into {len(tables)} table(s).")
+        if settings:
+            notes.append(f"Read {len(settings)} run block(s) from the Keithley Settings sheet.")
     names = {normalize(parse_header_base(h)) for t in tables for h in t.headers}
     if b1500:
         fmt = "Keysight B1500 / EasyEXPERT CSV"
@@ -407,6 +584,17 @@ def _split_direction(a: int, b: int, xv: np.ndarray, step: float) -> list[tuple[
     return [(s, e) for s, e in out if e - s >= 3]
 
 
+def _same_fixed(a: dict, b: dict) -> bool:
+    """Equal bias conditions, treating unknown (NaN) as equal to unknown."""
+    if a.keys() != b.keys():
+        return False
+    for k in a:
+        x, y = a[k], b[k]
+        if not ((np.isnan(x) and np.isnan(y)) or x == y):
+            return False
+    return True
+
+
 def guess_x(df: pd.DataFrame) -> str:
     volts = [c for c in df.columns if c.startswith("V")] or [c for c in df.columns if not c.startswith("_")]
     return max(volts, key=lambda c: _nuniq(df[c]))
@@ -449,7 +637,7 @@ def split_sweeps(df: pd.DataFrame, meas_type: str, x: str | None = None, dim1: i
         seg = df.iloc[a:b]
         fixed = {s: _rep(seg[s], s) for s in stepped}
         direction = "up" if xv[b - 1] > xv[a] else "down"
-        same_loop = (prev is not None and prev["fixed"] == fixed and direction not in prev["dirs"]
+        same_loop = (prev is not None and _same_fixed(prev["fixed"], fixed) and direction not in prev["dirs"]
                      and a <= prev["end"])
         if same_loop:
             prev["dirs"].add(direction)
@@ -494,29 +682,70 @@ def table_frames(table: RawTable, maps: list[ColumnMap], wide_mode: str | None =
     return mode, out
 
 
+BIAS_CANON = ("Vd", "Vg")          # biases worth recovering from Settings (source/body are usually 0 V)
+
+
+def run_table(t: RawTable, maps: list[ColumnMap], run_bias: dict | None = None) -> list[dict]:
+    """Per-run bias summary: [{'sheet', 'n', 'bias': {canon: v}, 'source': {canon: 'Settings'|'user'|'measured'}}]."""
+    measured = {cm.canonical for cm in maps if cm.canonical}
+    out = []
+    for r in t.meta.get("runs", []):
+        bias, src = {}, {}
+        for name, v in r.get("bias", {}).items():
+            c = ALIAS_LOOKUP.get(normalize(name))
+            if c in BIAS_CANON and c not in measured:
+                bias[c], src[c] = v, "Settings"
+        for c, v in (run_bias or {}).get(r["sheet"], {}).items():
+            if c in BIAS_CANON and c not in measured and v is not None and np.isfinite(v):
+                bias[c], src[c] = float(v), "user"
+        out.append({"sheet": r["sheet"], "n": r["rows"][1] - r["rows"][0], "bias": bias, "source": src,
+                    "dual": r.get("dual"), "settings": r.get("settings", False)})
+    return out
+
+
+def _apply_runs(f: pd.DataFrame, t: RawTable, runs: list[dict], group: int | None) -> pd.DataFrame:
+    meta_runs = t.meta.get("runs", [])
+    if not meta_runs:
+        if group is not None:
+            f["_grp"] = group
+        return f
+    n = len(f)
+    grp = np.zeros(n)
+    cols: dict = {}
+    for k, (mr, r) in enumerate(zip(meta_runs, runs)):
+        a, b = mr["rows"]
+        grp[a:b] = k * 1000 + (group or 0)
+        for c, v in r["bias"].items():
+            cols.setdefault(c, np.full(n, np.nan))[a:b] = v
+    if len(meta_runs) > 1 or group is not None:
+        f["_grp"] = grp
+    for c, arr in cols.items():
+        if c not in f:
+            f[c] = arr
+    return f
+
+
 def devices_from_file(pf: ParsedFile, meas_type: str | None = None, wide_mode: str | None = None,
                       overrides: dict | None = None, unit_overrides: dict | None = None,
-                      x: str | None = None) -> list[Device]:
+                      x: str | None = None, run_bias: dict | None = None) -> list[Device]:
     stem = Path(pf.name).stem
     devices: list[Device] = []
     multi = len(pf.tables) > 1
+    geo = geometry_from_name(pf.name)
     for t in pf.tables:
         maps = map_headers(t.headers, overrides, unit_overrides)
         mode, frames = table_frames(t, maps, wide_mode)
+        runs = run_table(t, maps, run_bias)
         mapping = {cm.canonical: cm.header for cm in maps if cm.canonical}
         dim1 = (t.meta.get("Dimension1") or [None])[0]
         base = f"{stem}" + (f" [{t.label}]" if multi and t.label else "")
         if mode == "steps":
-            parts = []
-            for g, f in frames:
-                f = f.copy()
-                f["_grp"] = g
-                parts.append(f)
+            parts = [_apply_runs(f.copy(), t, runs, g) for g, f in frames]
             jobs = [(base, pd.concat(parts, ignore_index=True), None)]
         elif mode == "devices":
-            jobs = [(f"{base} #{g}", f, dim1) for g, f in frames]
+            jobs = [(f"{base} #{g}", _apply_runs(f.copy(), t, runs, None), dim1) for g, f in frames]
         else:
-            jobs = [(base, frames[0][1], dim1)]
+            jobs = [(base, _apply_runs(frames[0][1].copy(), t, runs, None), dim1)]
         for name, df, d1 in jobs:
             df = df.dropna(how="all", subset=[c for c in df.columns if not c.startswith("_")])
             if df.empty:
@@ -536,6 +765,12 @@ def devices_from_file(pf: ParsedFile, meas_type: str | None = None, wide_mode: s
             except ValueError as exc:
                 notes.append(str(exc))
                 sweeps = []
-            devices.append(Device(name, f"{pf.name}" + (f" [{t.label}]" if t.label else ""), sweeps, mt,
-                                  pf.fmt, mapping, notes, df))
+            missing = [r["sheet"] for r in runs if mt in ("IdVg", "IdVd") and "Vd" not in mapping
+                       and "Vd" not in r["bias"]]
+            if missing:
+                notes.append(f"Vd not recorded for run(s) {', '.join(missing)}: enter it in step 1.")
+            dev = Device(name, f"{pf.name}" + (f" [{t.label}]" if t.label else ""), sweeps, mt,
+                         pf.fmt, mapping, notes, df)
+            dev.runs, dev.geo = runs, dict(geo)
+            devices.append(dev)
     return devices
