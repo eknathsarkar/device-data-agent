@@ -1,6 +1,6 @@
 # Device Data Agent
 
-**Open the app:** <https://device-data-agent.streamlit.app> · **User guide:** [docs/USER_GUIDE.md](docs/USER_GUIDE.md)
+**Open the app:** <https://device-data-agent.streamlit.app> · **User manual:** [docs/USER_GUIDE.md](docs/USER_GUIDE.md) ([PDF](docs/Device%20Data%20Agent%20-%20User%20Manual.pdf))
 
 From raw parameter-analyzer files to extracted device parameters and publication-ready figures, in one tool.
 Built for the device research group workflow (ECE 8803 *AI for Semiconductors*, Fall 2026 final project).
@@ -25,7 +25,7 @@ The LLM never produces numbers: it only proposes column mappings and analysis pl
 Windows: double-click **`Run locally.bat`** (installs the packages on first start). Or:
 
 ```bash
-git clone https://github.com/<owner>/device-data-agent.git
+git clone https://github.com/eknathsarkar/device-data-agent.git
 cd device-data-agent
 pip install -r requirements.txt
 streamlit run app.py
