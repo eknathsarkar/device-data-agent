@@ -1,7 +1,7 @@
 """Optional LLM layer (Claude API). The app runs fully without it.
 
 The LLM only *proposes*: a column mapping for an unknown file layout, or an analysis plan for a
-measurement described in words. Its output is constrained to a JSON schema (tool use), shown to the
+measurement described in words. Its output is constrained to a JSON schema (structured outputs), shown to the
 user for confirmation, and executed by the deterministic code in this package. It never produces
 numerical results.
 
@@ -83,13 +83,42 @@ def get_key(explicit: str | None = None) -> str | None:
     return explicit or get_secret("ANTHROPIC_API_KEY")
 
 
+def _strict(schema):
+    """Copy of a JSON schema with additionalProperties: false on every object (required by structured outputs
+    and strict tools)."""
+    if isinstance(schema, dict):
+        out = {k: _strict(v) for k, v in schema.items()}
+        if out.get("type") == "object":
+            out["additionalProperties"] = False
+        return out
+    if isinstance(schema, list):
+        return [_strict(v) for v in schema]
+    return schema
+
+
 def _call(tool: dict, prompt: str, key: str, model: str) -> dict:
+    """Schema-constrained answer. First choice: structured outputs (output_config.format, JSON schema).
+    Fallback: a strict tool with tool_choice auto. Forced tool_choice ("tool"/"any") is not used because
+    Claude Sonnet 5.5 rejects it."""
     import anthropic
     client = anthropic.Anthropic(api_key=key)
+    schema = _strict(tool["input_schema"])
+    bad_request = getattr(anthropic, "BadRequestError", Exception)
+    try:
+        resp = client.messages.create(
+            model=model, max_tokens=4000, system=SYSTEM,
+            messages=[{"role": "user", "content": prompt}],
+            extra_body={"output_config": {"format": {"type": "json_schema", "schema": schema}}},
+        )
+        text = next((b.text for b in resp.content if getattr(b, "type", "") == "text"), "")
+        if text.strip():
+            return json.loads(text)
+    except bad_request:
+        pass                                          # model or API without structured outputs: use a strict tool
     resp = client.messages.create(
-        model=model, max_tokens=1500, system=SYSTEM, tools=[tool],
-        tool_choice={"type": "tool", "name": tool["name"]},
-        messages=[{"role": "user", "content": prompt}],
+        model=model, max_tokens=4000, system=SYSTEM,
+        tools=[{**tool, "input_schema": schema, "strict": True}], tool_choice={"type": "auto"},
+        messages=[{"role": "user", "content": f"{prompt}\n\nAnswer by calling the {tool['name']} tool."}],
     )
     for block in resp.content:
         if getattr(block, "type", "") == "tool_use":
