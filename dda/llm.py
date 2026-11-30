@@ -126,14 +126,28 @@ def _call(tool: dict, prompt: str, key: str, model: str) -> dict:
     raise RuntimeError("The model returned no structured answer.")
 
 
+def _enum(value, allowed: list[str]):
+    """Structured outputs do not guarantee the capitalization of enum strings: match case-insensitively."""
+    if not isinstance(value, str):
+        return value
+    return {a.lower(): a for a in allowed}.get(value.strip().lower(), value)
+
+
 def propose_mapping(filename: str, preview: str, key: str, model: str = DEFAULT_MODEL) -> dict:
     prompt = (f"File: {filename}\nFirst rows (header first):\n```\n{preview}\n```\n"
               "Map every column. Use 'ignore' for derived quantities (gm, SS, log, sqrt) and bookkeeping columns.")
-    return _call(MAPPING_TOOL, prompt, key, model)
+    out = _call(MAPPING_TOOL, prompt, key, model)
+    out["measurement_type"] = _enum(out.get("measurement_type"), ["IdVg", "IdVd", "CV", "Other"])
+    for col in out.get("columns", []):
+        col["canonical"] = _enum(col.get("canonical"), CANONICAL_ENUM)
+    return out
 
 
 def propose_plan(description: str, columns: list[str], preview: str, key: str, model: str = DEFAULT_MODEL) -> dict:
     prompt = (f"Measurement description from the researcher:\n\"{description}\"\n\n"
               f"Available columns: {json.dumps(columns)}\nFirst rows:\n```\n{preview}\n```\n"
               "Choose x and y from the available columns and the analysis that matches the description.")
-    return _call(PLAN_TOOL, prompt, key, model)
+    out = _call(PLAN_TOOL, prompt, key, model)
+    out["y_scale"] = _enum(out.get("y_scale"), ["linear", "log"])
+    out["analysis"] = _enum(out.get("analysis"), ["PV", "IV", "none"])
+    return out

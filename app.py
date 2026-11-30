@@ -321,6 +321,8 @@ with tabs[0]:
             with st.expander(f"**{SHORT[c['meas_type']]}** · {pf0.fmt} · {len(pfs)} file(s): {names}", expanded=len(groups) <= 3):
                 left, right = st.columns([1, 2], gap="large")
                 with left:
+                    if f"_pending_mt_{sig}" in ss:                # set by the AI button; applied before the radio exists
+                        ss[f"mt_{sig}"] = ss.pop(f"_pending_mt_{sig}")
                     ss.setdefault(f"mt_{sig}", c["meas_type"])
                     mt = st.radio("Measurement type", list(TYPE_LABELS), format_func=TYPE_LABELS.get, key=f"mt_{sig}")
                     st.caption(f"Agent: {c['guess']}")
@@ -386,8 +388,9 @@ with tabs[0]:
                                               for col in res.get("columns", []) if col.get("header") in pf0.headers}
                             c["units"] = {col["header"]: col.get("unit", "") for col in res.get("columns", [])
                                           if col.get("header") in pf0.headers and col.get("unit")}
-                            c["meas_type"] = res.get("measurement_type", c["meas_type"])
-                            ss[f"mt_{sig}"] = c["meas_type"]           # keep the bound radio in step
+                            if res.get("measurement_type") in TYPE_LABELS:
+                                c["meas_type"] = res["measurement_type"]
+                            ss[f"_pending_mt_{sig}"] = c["meas_type"]  # the bound radio follows on the rerun
                             c["map_ver"] += 1
                             log("AI mapping", f"{pf0.name}: {res.get('reasoning', '')}")
                             st.rerun()
